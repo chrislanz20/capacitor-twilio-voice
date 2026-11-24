@@ -111,6 +111,10 @@ public class CapacitorTwilioVoicePlugin: CAPPlugin, CAPBridgedPlugin, PushKitEve
     // The staffer (app button, iPhone call screen) put the call on hold while
     // a heal hold was in flight: theirs wins, our unhold is skipped.
     private var userHoldSinceHeal = Set<UUID>()
+    // Until when a route change is assumed to come from our own repair.
+    private var repairQuietUntil: Date?
+    // Our unhold was turned down because the staffer held the call: not a failure.
+    private var healUnholdDeclined = Set<UUID>()
     // When iOS (not the app's button) put a call on hold. Only a hold that came
     // right at connect is the stuck-hold failure; a later one may be the staffer
     // tapping Hold on the iOS call screen, a Watch or CarPlay, and is never lifted.
@@ -232,6 +236,15 @@ public class CapacitorTwilioVoicePlugin: CAPPlugin, CAPBridgedPlugin, PushKitEve
         // updateProximityMonitoring does, or two threads touch it at once.
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            // The speaker choice follows the route the staffer picked anywhere
+            // (iPhone call screen, Control Center, a headset), so a repair
+            // re-applies what they have NOW, never an older choice.
+            if !self.activeCalls.isEmpty {
+                self.lastSpeakerChoice = SilentCallHealPolicy.speakerChoice(
+                    outputs: outputs, reason: self.routeChangeReasonString(reasonValue),
+                    current: self.lastSpeakerChoice,
+                    duringRepair: (self.repairQuietUntil.map { Date() < $0 } ?? false))
+            }
             self.notifyListeners("audioRouteChanged", data: [
                 "reason": self.routeChangeReasonString(reasonValue),
                 "outputs": outputs.joined(separator: ","),
@@ -1416,6 +1429,7 @@ extension CapacitorTwilioVoicePlugin {
         watchdogTokens[uuid] = token
         healState[uuid] = SilentCallHealPolicy.State()
         activationNudged.remove(uuid)
+        healUnholdDeclined.remove(uuid)
         soundAfterNudgeLogged.remove(uuid)
         readingInFlight.remove(uuid)
         healHoldPhase.removeValue(forKey: uuid)
@@ -1432,6 +1446,7 @@ extension CapacitorTwilioVoicePlugin {
         watchdogTokens.removeValue(forKey: uuid)
         healState.removeValue(forKey: uuid)
         activationNudged.remove(uuid)
+        healUnholdDeclined.remove(uuid)
         soundAfterNudgeLogged.remove(uuid)
         readingInFlight.remove(uuid)
         healHoldPhase.removeValue(forKey: uuid)
@@ -1535,15 +1550,23 @@ extension CapacitorTwilioVoicePlugin {
     // Stop and restart the audio graph, then re-apply the speaker choice the
     // staffer made. Mute is a separate switch on the call and is never touched.
     private func toggleAudioDevice(token: Int, uuid: UUID) {
-        let speaker = lastSpeakerChoice
+        markRepairInProgress()
         audioDevice.isEnabled = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             guard let self = self,
                   let call = self.liveWatchdogCall(token: token, uuid: uuid),
                   !self.userHeld(call, uuid) else { return }
             self.audioDevice.isEnabled = true
-            self.toggleAudioRoute(toSpeaker: speaker)
+            // The CURRENT choice, read now: the staffer may have changed the
+            // route (iPhone call screen, Control Center) since the repair began.
+            self.toggleAudioRoute(toSpeaker: self.lastSpeakerChoice)
         }
+    }
+
+    // Route changes during a repair (and just after) are ours, not the
+    // staffer's choosing; they never overwrite the speaker choice.
+    private func markRepairInProgress() {
+        repairQuietUntil = Date().addingTimeInterval(SilentCallHealPolicy.repairRouteQuiet)
     }
 
     // One reading of the call's sound, then the policy's decision carried out.
@@ -1569,10 +1592,11 @@ extension CapacitorTwilioVoicePlugin {
                 let ctx = SilentCallHealPolicy.Context(
                     sinceConnect: self.sinceConnect(uuid), callLive: true,
                     muted: live.isMuted, held: self.userHeld(live, uuid),
-                    audioOff: !self.audioDevice.isEnabled || !self.audioSessionActive)
+                    otherLiveCall: self.callObserver.calls.contains { $0.uuid != uuid && !$0.hasEnded })
                 let before = self.healState[uuid] ?? SilentCallHealPolicy.State()
-                let decision = SilentCallHealPolicy.decide(reading, ctx, before)
-                self.healState[uuid] = SilentCallHealPolicy.observe(reading, ctx, before)
+                let after = SilentCallHealPolicy.observe(reading, ctx, before)
+                self.healState[uuid] = after
+                let decision = SilentCallHealPolicy.decide(reading, ctx, after)
                 let deadNow = SilentCallHealPolicy.isDead(reading, muted: ctx.muted, held: ctx.held)
 
                 var data: [String: Any] = [
@@ -1624,10 +1648,9 @@ extension CapacitorTwilioVoicePlugin {
     // Returns the try's own result for the log; the sound is read again after
     // recheckAfterTry and the policy decides what comes next.
     private func runHealStep(_ step: SilentCallHealPolicy.Step, token: Int, uuid: UUID) -> [String: Any] {
-        var st = healState[uuid] ?? SilentCallHealPolicy.State()
-        st.tries += 1
-        st.inFlight = true
+        let st = SilentCallHealPolicy.afterTry(healState[uuid] ?? SilentCallHealPolicy.State())
         healState[uuid] = st
+        markRepairInProgress()
         var out: [String: Any] = ["try": st.tries]
         switch step {
         case .deviceToggle:
@@ -1692,7 +1715,10 @@ extension CapacitorTwilioVoicePlugin {
         let unhold = CXTransaction(action: CXSetHeldCallAction(call: uuid, onHold: false))
         callKitCallController.request(unhold) { [weak self] error in
             DispatchQueue.main.async {
-                guard let self = self, let error = error else { return }
+                guard let self = self else { return }
+                // Turned down for the staffer's own hold: already handled.
+                if self.healUnholdDeclined.remove(uuid) != nil { return }
+                guard let error = error else { return }
                 self.healHoldPhase.removeValue(forKey: uuid)
                 // The call is still held: the app's Hold button must say so.
                 self.notifyListeners("callHoldChanged", data: ["callSid": uuid.uuidString, "onHold": true, "byApp": false])
@@ -1700,7 +1726,8 @@ extension CapacitorTwilioVoicePlugin {
                 // The ladder cannot go on from a hold it could not lift: say
                 // "no sound" now, so the staffer and the server know at once.
                 guard self.liveWatchdogCall(token: token, uuid: uuid) != nil,
-                      self.healState[uuid]?.reported == false else { return }
+                      self.healState[uuid]?.reported == false,
+                      self.healState[uuid]?.healed == false else { return }
                 self.healState[uuid]?.reported = true
                 var data: [String: Any] = ["callSid": uuid.uuidString, "action": "no-sound-reported",
                                            "reason": "unhold-refused", "phase": "callback",
@@ -1852,7 +1879,7 @@ extension CapacitorTwilioVoicePlugin {
             // Proven safety boundary: a refused activation never toggles the graph.
             return AudioRecoveryFailure(phase: phase, error: error as NSError).diagnostic
         }
-        let speaker = lastSpeakerChoice
+        markRepairInProgress()
         audioDevice.isEnabled = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             // Only the same call, still live and not on hold, gets its audio back.
@@ -1860,7 +1887,7 @@ extension CapacitorTwilioVoicePlugin {
                   let call = self.liveWatchdogCall(token: token, uuid: uuid),
                   !call.isOnHold else { return }
             self.audioDevice.isEnabled = true
-            self.toggleAudioRoute(toSpeaker: speaker)
+            self.toggleAudioRoute(toSpeaker: self.lastSpeakerChoice)
         }
         // An accepted request is not proof of audible two-way audio.
         return ["action": "restart-requested", "phase": "activation-accepted"]
@@ -2059,6 +2086,17 @@ extension CapacitorTwilioVoicePlugin: CXProviderDelegate {
             // and it is never mistaken for a hold iOS imposed.
             let phase = healHoldPhase[uuid]
             let byHeal = (phase == .holding && action.isOnHold) || (phase == .unholding && !action.isOnHold)
+            if byHeal, !action.isOnHold, userHoldSinceHeal.contains(uuid) {
+                // The staffer held the call after we asked to lift our hold:
+                // theirs wins, the call stays held and the app is told so.
+                healHoldPhase.removeValue(forKey: uuid)
+                userHoldSinceHeal.remove(uuid)
+                healUnholdDeclined.insert(uuid)
+                action.fail()
+                notifyListeners("callHoldChanged", data: ["callSid": uuid.uuidString, "onHold": true, "byApp": true])
+                emitHealHoldResult(uuid: uuid, result: "kept-user-hold", error: nil)
+                return
+            }
             if byHeal {
                 if action.isOnHold { healHoldPhase[uuid] = .held } else { healHoldPhase.removeValue(forKey: uuid) }
                 call.isOnHold = action.isOnHold

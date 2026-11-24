@@ -21,6 +21,9 @@ enum SilentCallHealPolicy {
     static let readingInterval: TimeInterval = 2.0
     /// A CallKit hold is lifted this long after it lands (step 3).
     static let holdDwell: TimeInterval = 0.6
+    /// Route changes this long after a repair starts are taken as the
+    /// repair's own doing, never as the staffer's speaker choice.
+    static let repairRouteQuiet: TimeInterval = 2.0
 
     enum Step: String, CaseIterable {
         case deviceToggle = "device-toggle"       // what the 2:14 call's "audio device change" did
@@ -57,12 +60,20 @@ enum SilentCallHealPolicy {
         callLive && !alreadyNudged && !sessionActive && sinceConnect >= activationGrace
     }
 
+    /// Dead readings in a row (2 s apart) before ANY repair. Jail calls have
+    /// long pauses; one quiet instant must never set off a repair, least of
+    /// all a CallKit hold.
+    static let deadReadingsBeforeRepair = 2
+
     struct State: Equatable {
         var tries = 0
         var inFlight = false
         var reported = false
-        var prevDead = false
-        var lastPacketsSent: Int?
+        /// Dead readings in a row since the last repair (or since connect).
+        var consecutiveDead = 0
+        /// Sound was heard after a repair: no more repairs on this call, ever,
+        /// and never a "no sound" report.
+        var healed = false
     }
 
     struct Context {
@@ -70,8 +81,9 @@ enum SilentCallHealPolicy {
         var callLive: Bool
         var muted: Bool
         var held: Bool
-        /// The plugin's own state says audio is off (no activation / graph off).
-        var audioOff: Bool
+        /// Another live call is on the phone (a held cell call, FaceTime...).
+        /// A CallKit hold of ours could swap the person onto it: step 3 is skipped.
+        var otherLiveCall: Bool = false
     }
 
     enum Decision: Equatable {
@@ -80,10 +92,12 @@ enum SilentCallHealPolicy {
         case reportNoSound
     }
 
-    /// What to do with one reading. Pure: the caller updates `State` from the result.
+    /// What to do once a reading has been observed (`s` is the state AFTER
+    /// observe). Pure: the caller carries it out and updates `State`.
     static func decide(_ r: Reading?, _ c: Context, _ s: State) -> Decision {
         if !c.callLive { return .none("call-gone") }
         if s.reported { return .none("already-reported") }
+        if s.healed { return .none("healed") }
         if s.inFlight { return .none("try-in-flight") }
         if c.muted { return .none("muted") }
         if c.held { return .none("on-hold") }
@@ -91,26 +105,43 @@ enum SilentCallHealPolicy {
         if !isDead(r, muted: c.muted, held: c.held) {
             return .none(hasSound(r) ? "sound-ok" : "waiting-for-stats")
         }
-        // One quiet instant is not proof (a pause in speech). The first try
-        // needs the plugin's own state to say audio is off, or a second dead
-        // reading in a row with nothing new sent from the mic. After a try,
-        // one dead reading is enough to go on.
-        let stalled = s.lastPacketsSent.map { $0 == r.packetsSent } ?? false
-        let confirmed = s.tries > 0 || c.audioOff || (s.prevDead && stalled)
-        if !confirmed { return .none("watching") }
+        if s.consecutiveDead < deadReadingsBeforeRepair { return .none("watching") }
         if s.tries >= maxTries { return .reportNoSound }
         if c.sinceConnect > healWindow { return s.tries > 0 ? .reportNoSound : .none("window-closed") }
         guard let step = step(forTry: s.tries) else { return .reportNoSound }
+        if step == .holdUnhold && c.otherLiveCall { return .reportNoSound }
         return .attempt(step)
     }
 
-    /// The state after a reading, before any decision is carried out.
+    /// The state after a reading, before any decision is carried out. Sound
+    /// after a repair latches `healed`; any non-dead reading resets the run.
     static func observe(_ r: Reading?, _ c: Context, _ s: State) -> State {
         var n = s
-        guard let r = r else { return n }
-        n.prevDead = isDead(r, muted: c.muted, held: c.held)
-        n.lastPacketsSent = r.packetsSent
+        guard let r = r, !s.inFlight else { return n }
+        if isDead(r, muted: c.muted, held: c.held) {
+            n.consecutiveDead += 1
+        } else {
+            n.consecutiveDead = 0
+            if s.tries > 0 && hasSound(r) { n.healed = true }
+        }
         return n
+    }
+
+    /// State right after a repair try starts: counted, and the dead run starts over.
+    static func afterTry(_ s: State) -> State {
+        var n = s
+        n.tries += 1
+        n.inFlight = true
+        n.consecutiveDead = 0
+        return n
+    }
+
+    /// The staffer's speaker choice after iOS reports a route change. Only a
+    /// change the staffer could have made counts: not one our own repair
+    /// caused (category re-assert, graph restart), and not an empty route.
+    static func speakerChoice(outputs: [String], reason: String, current: Bool, duringRepair: Bool) -> Bool {
+        if duringRepair || reason == "category-change" || outputs.isEmpty { return current }
+        return outputs.contains("Speaker")
     }
 
     /// Keep reading the sound? Readings stop when the call ends, after a
