@@ -45,6 +45,7 @@ FAULTS = {
     'try-not-counted': ('plugin', '        st.tries += 1\n        st.inFlight = true', '        st.inFlight = true'),
     'report-not-latched': ('plugin', '                    self.healState[uuid]?.reported = true\n', ''),
     'unhold-refusal-no-report': ('plugin', '                self.healState[uuid]?.reported = true\n                var data: [String: Any] = ["callSid": uuid.uuidString, "action": "no-sound-reported",', '                var data: [String: Any] = ["callSid": uuid.uuidString, "action": "unused",'),
+    'sound-back-not-logged': ('plugin', '                        self.soundAfterNudgeLogged.insert(uuid)\n                        log = true', '                        self.soundAfterNudgeLogged.insert(uuid)'),
     'unhold-refusal-silent': ('plugin', '                self.notifyListeners("callHoldChanged", data: ["callSid": uuid.uuidString, "onHold": true, "byApp": false])\n', ''),
 }
 fault = os.environ.get('SILENT_HEAL_FAULT', '')
@@ -144,7 +145,7 @@ final class CapacitorTwilioVoicePlugin {
   static let stuckHoldWindow: TimeInterval = 1.5
   enum HealHoldPhase { case holding, held, unholding }
   var watchdogTokens: [UUID: Int] = [:]; var callConnectedAt: [UUID: Date] = [:]
-  var healState: [UUID: SilentCallHealPolicy.State] = [:]; var activationNudged = Set<UUID>(); var readingInFlight = Set<UUID>()
+  var healState: [UUID: SilentCallHealPolicy.State] = [:]; var activationNudged = Set<UUID>(); var readingInFlight = Set<UUID>(); var soundAfterNudgeLogged = Set<UUID>()
   var healHoldPhase: [UUID: HealHoldPhase] = [:]; var userHoldSinceHeal = Set<UUID>()
   var callKitHoldAt: [UUID: Date] = [:]; var answerRequestedAt: [UUID: Date] = [:]; var lastAudioActivateAt: Date?
   var heldByCallKit = false; var appHoldRequested = false; var activeCall: Call?; var activeCalls: [String: Call] = [:]
@@ -299,6 +300,13 @@ do { let p = CapacitorTwilioVoicePlugin(); let c = newCall(p); c.mic = 800; c.sp
   let m = c.statsCalls; VClock.t = 61
   p.callDidReceiveQualityWarnings(call: c, currentWarnings: [NSNumber(value: 4)], previousWarnings: [])
   check(c.statsCalls == m, "H: no warning reading after the first minute") }
+
+// I. Nudge, stats only arrive at the 2nd reading, then sound: "sound is back" is
+//    logged even though it is not the first reading (the server is waiting on it).
+do { let p = CapacitorTwilioVoicePlugin(); let c = newCall(p); c.noStats = true
+  ManualQueue.main.run(until: 3.0); c.noStats = false; c.mic = 500; c.spk = 400
+  ManualQueue.main.run(until: 120)
+  check(actions(p).first == "activation-nudge" && actions(p).filter { $0 == "audio-observed" }.count == 1, "I: one audio-observed after the nudge, got \(actions(p))") }
 
 print(failures == 0 ? "PASS silent-heal: policy cases + real plugin methods (healthy, never-activated, healed, muted, user hold, ended, refusals, late warning)" : "FAILED \(failures)")
 exit(failures == 0 ? 0 : 1)

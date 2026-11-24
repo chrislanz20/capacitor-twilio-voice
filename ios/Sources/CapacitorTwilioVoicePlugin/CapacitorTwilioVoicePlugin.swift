@@ -101,6 +101,9 @@ public class CapacitorTwilioVoicePlugin: CAPPlugin, CAPBridgedPlugin, PushKitEve
     private var healState: [UUID: SilentCallHealPolicy.State] = [:]
     private var activationNudged = Set<UUID>()
     private var readingInFlight = Set<UUID>()
+    // Sound seen after an activation nudge: logged once, so the server hears
+    // "sound is back" whichever reading first sees it.
+    private var soundAfterNudgeLogged = Set<UUID>()
     private enum HealHoldPhase { case holding, held, unholding }
     // A CallKit hold/unhold THIS plugin asked for to re-hand the audio (step 3).
     // Never shown to the app as a hold, never treated as a stuck iOS hold.
@@ -1413,6 +1416,7 @@ extension CapacitorTwilioVoicePlugin {
         watchdogTokens[uuid] = token
         healState[uuid] = SilentCallHealPolicy.State()
         activationNudged.remove(uuid)
+        soundAfterNudgeLogged.remove(uuid)
         readingInFlight.remove(uuid)
         healHoldPhase.removeValue(forKey: uuid)
         userHoldSinceHeal.remove(uuid)
@@ -1428,6 +1432,7 @@ extension CapacitorTwilioVoicePlugin {
         watchdogTokens.removeValue(forKey: uuid)
         healState.removeValue(forKey: uuid)
         activationNudged.remove(uuid)
+        soundAfterNudgeLogged.remove(uuid)
         readingInFlight.remove(uuid)
         healHoldPhase.removeValue(forKey: uuid)
         userHoldSinceHeal.remove(uuid)
@@ -1593,6 +1598,11 @@ extension CapacitorTwilioVoicePlugin {
                     log = true
                 case .none(let reason):
                     data["reason"] = reason
+                    if reason == "sound-ok", self.activationNudged.contains(uuid),
+                       !self.soundAfterNudgeLogged.contains(uuid) {
+                        self.soundAfterNudgeLogged.insert(uuid)
+                        log = true
+                    }
                     switch reason {
                     case "sound-ok": data["action"] = "audio-observed"
                     case "waiting-for-stats": data["action"] = "waiting-for-stats"
