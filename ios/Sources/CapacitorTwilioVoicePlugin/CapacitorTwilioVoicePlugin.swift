@@ -96,10 +96,18 @@ public class CapacitorTwilioVoicePlugin: CAPPlugin, CAPBridgedPlugin, PushKitEve
     private var audioLifecycleGeneration = 0
     // Per call (CallKit UUID): a call ending must never cancel another call's checks.
     private var watchdogTokens: [UUID: Int] = [:]
-    private var watchdogRestarts: [UUID: Int] = [:]
-    private var watchdogLastDead: [UUID: Bool] = [:]
-    private var watchdogLastPacketsSent: [UUID: Int] = [:]
     private var callConnectedAt: [UUID: Date] = [:]
+    // Silent-call self-heal (Nov 24 2026). Decisions: SilentCallHealPolicy.swift.
+    private var healState: [UUID: SilentCallHealPolicy.State] = [:]
+    private var activationNudged = Set<UUID>()
+    private var readingInFlight = Set<UUID>()
+    private enum HealHoldPhase { case holding, held, unholding }
+    // A CallKit hold/unhold THIS plugin asked for to re-hand the audio (step 3).
+    // Never shown to the app as a hold, never treated as a stuck iOS hold.
+    private var healHoldPhase: [UUID: HealHoldPhase] = [:]
+    // The staffer (app button, iPhone call screen) put the call on hold while
+    // a heal hold was in flight: theirs wins, our unhold is skipped.
+    private var userHoldSinceHeal = Set<UUID>()
     // When iOS (not the app's button) put a call on hold. Only a hold that came
     // right at connect is the stuck-hold failure; a later one may be the staffer
     // tapping Hold on the iOS call screen, a Watch or CarPlay, and is never lifted.
@@ -745,6 +753,8 @@ public class CapacitorTwilioVoicePlugin: CAPPlugin, CAPBridgedPlugin, PushKitEve
         // Through CallKit for the same reason as mute. Marked as the app's own
         // hold so an ending cellular call never lifts a hold the staffer chose.
         appHoldRequested = true
+        // A staffer's own Hold beats a self-heal hold that is in flight.
+        if held, healHoldPhase[uuid] != nil { userHoldSinceHeal.insert(uuid) }
         let transaction = CXTransaction(action: CXSetHeldCallAction(call: uuid, onHold: held))
         callKitCallController.request(transaction) { [weak self] error in
             if let error = error {
@@ -1372,16 +1382,22 @@ extension CapacitorTwilioVoicePlugin: CallDelegate {
             "currentWarnings": currentWarningStrings,
             "previousWarnings": previousWarningStrings
         ])
+
+        // Silent-call self-heal: a NEW warning (constant audio in or out, in
+        // the first minute) asks for a sound reading right now. The warning
+        // alone never repairs anything: it also fires in ordinary pauses.
+        let newWarnings = currentWarningStrings.filter { !previousWarningStrings.contains($0) }
+        if let uuid = call.uuid, let token = watchdogTokens[uuid],
+           SilentCallHealPolicy.warningTriggersReading(newWarnings: newWarnings,
+                                                       sinceConnect: sinceConnect(uuid)) {
+            takeAudioReading(token: token, uuid: uuid, round: -1, trigger: "sdk-warning", completion: nil)
+        }
     }
 }
 
-// MARK: - Dead-audio watchdog
+// MARK: - Dead-audio watchdog + silent-call self-heal
 
 extension CapacitorTwilioVoicePlugin {
-    // Checks at about 2, 4, 6 and 8 seconds after connect.
-    private static let audioWatchdogRounds = 4
-    private static let audioWatchdogInterval: Double = 2.0
-    private static let audioWatchdogMaxRestarts = 2
     // The stuck holds seen were 0.7s after connect; a person cannot tap Hold that fast.
     private static let stuckHoldWindow: TimeInterval = 1.5
 
@@ -1395,26 +1411,38 @@ extension CapacitorTwilioVoicePlugin {
         guard let uuid = call.uuid else { return }
         let token = (watchdogTokens[uuid] ?? 0) + 1
         watchdogTokens[uuid] = token
-        watchdogRestarts[uuid] = 0
-        watchdogLastDead[uuid] = false
-        watchdogLastPacketsSent.removeValue(forKey: uuid)
+        healState[uuid] = SilentCallHealPolicy.State()
+        activationNudged.remove(uuid)
+        readingInFlight.remove(uuid)
+        healHoldPhase.removeValue(forKey: uuid)
+        userHoldSinceHeal.remove(uuid)
         callConnectedAt[uuid] = Date()
+        // Step (a): did iOS hand this call its audio within the grace?
+        DispatchQueue.main.asyncAfter(deadline: .now() + SilentCallHealPolicy.activationGrace) { [weak self] in
+            self?.checkActivation(token: token, uuid: uuid)
+        }
         scheduleAudioWatchdogCheck(token: token, uuid: uuid, round: 0)
     }
 
     func clearAudioWatchdog(for uuid: UUID) {
         watchdogTokens.removeValue(forKey: uuid)
-        watchdogRestarts.removeValue(forKey: uuid)
-        watchdogLastDead.removeValue(forKey: uuid)
-        watchdogLastPacketsSent.removeValue(forKey: uuid)
+        healState.removeValue(forKey: uuid)
+        activationNudged.remove(uuid)
+        readingInFlight.remove(uuid)
+        healHoldPhase.removeValue(forKey: uuid)
+        userHoldSinceHeal.remove(uuid)
         callConnectedAt.removeValue(forKey: uuid)
         callKitHoldAt.removeValue(forKey: uuid)
         answerRequestedAt.removeValue(forKey: uuid)
     }
 
+    private func sinceConnect(_ uuid: UUID) -> TimeInterval {
+        guard let at = callConnectedAt[uuid] else { return 0 }
+        return Date().timeIntervalSince(at)
+    }
+
     private func scheduleAudioWatchdogCheck(token: Int, uuid: UUID, round: Int) {
-        guard round < CapacitorTwilioVoicePlugin.audioWatchdogRounds else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + CapacitorTwilioVoicePlugin.audioWatchdogInterval) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + SilentCallHealPolicy.readingInterval) { [weak self] in
             self?.runAudioWatchdogCheck(token: token, uuid: uuid, round: round)
         }
     }
@@ -1427,10 +1455,23 @@ extension CapacitorTwilioVoicePlugin {
         return call
     }
 
+    // A hold the STAFFER chose (not our own heal hold).
+    private func userHeld(_ call: Call, _ uuid: UUID) -> Bool {
+        call.isOnHold && healHoldPhase[uuid] == nil
+    }
+
     private func runAudioWatchdogCheck(token: Int, uuid: UUID, round: Int) {
         guard let call = liveWatchdogCall(token: token, uuid: uuid) else { return }
+        let keepGoing = { [weak self] in
+            guard let self = self else { return }
+            let reported = self.healState[uuid]?.reported ?? false
+            guard self.liveWatchdogCall(token: token, uuid: uuid) != nil,
+                  SilentCallHealPolicy.keepReading(sinceConnect: self.sinceConnect(uuid), callLive: true, reported: reported)
+            else { return }
+            self.scheduleAudioWatchdogCheck(token: token, uuid: uuid, round: round + 1)
+        }
 
-        if call.isOnHold {
+        if userHeld(call, uuid) {
             // A hold the staffer chose is never touched (heldByCallKit is false
             // for the app's own button; the time window excludes a person
             // tapping Hold on the iOS screen). Only a hold iOS imposed right at
@@ -1441,68 +1482,236 @@ extension CapacitorTwilioVoicePlugin {
                     releaseStuckCallKitHold(callUUID: uuid, round: round)
                 }
             }
-            scheduleAudioWatchdogCheck(token: token, uuid: uuid, round: round + 1)
+            keepGoing()
             return
         }
+        takeAudioReading(token: token, uuid: uuid, round: round, trigger: "watchdog", completion: keepGoing)
+    }
 
+    // Step (a): connected, and CallKit never activated the audio within the
+    // grace. Re-assert the session's category and mode and switch the audio
+    // device off and on: the same thing the "audio device change" did on the
+    // 2:14 PM call that worked. Logged FIRST so the server learns of the risk
+    // while a transfer's hand-off is still undecided.
+    private func checkActivation(token: Int, uuid: UUID) {
+        guard let call = liveWatchdogCall(token: token, uuid: uuid),
+              SilentCallHealPolicy.needsActivationNudge(sinceConnect: sinceConnect(uuid),
+                                                        sessionActive: audioSessionActive,
+                                                        alreadyNudged: activationNudged.contains(uuid),
+                                                        callLive: true),
+              !userHeld(call, uuid) else { return }
+        activationNudged.insert(uuid)
+        var data: [String: Any] = ["callSid": uuid.uuidString, "twilioSid": call.sid,
+                                   "action": "activation-nudge", "phase": "observed",
+                                   "sessionActive": audioSessionActive,
+                                   "audioEnabled": audioDevice.isEnabled,
+                                   "lifecycleGeneration": audioLifecycleGeneration]
+        data.merge(reassertSessionCategory()) { _, new in new }
+        toggleAudioDevice(token: token, uuid: uuid)
+        data.merge(audioFacts(for: uuid)) { old, _ in old }
+        notifyListeners("audioWatchdog", data: data)
+    }
+
+    // Category + mode, set even when they already read right: on a call that
+    // iOS never activated, re-asserting them is part of what wakes the route.
+    private func reassertSessionCategory() -> [String: Any] {
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playAndRecord,
+                                                            mode: .voiceChat,
+                                                            options: [.allowBluetooth, .allowBluetoothA2DP, .allowAirPlay])
+            return ["categoryResult": "ok"]
+        } catch {
+            return ["categoryResult": "refused",
+                    "errorDomain": String((error as NSError).domain.prefix(96)),
+                    "errorCode": (error as NSError).code]
+        }
+    }
+
+    // Stop and restart the audio graph, then re-apply the speaker choice the
+    // staffer made. Mute is a separate switch on the call and is never touched.
+    private func toggleAudioDevice(token: Int, uuid: UUID) {
+        let speaker = lastSpeakerChoice
+        audioDevice.isEnabled = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self = self,
+                  let call = self.liveWatchdogCall(token: token, uuid: uuid),
+                  !self.userHeld(call, uuid) else { return }
+            self.audioDevice.isEnabled = true
+            self.toggleAudioRoute(toSpeaker: speaker)
+        }
+    }
+
+    // One reading of the call's sound, then the policy's decision carried out.
+    // Readings never overlap for one call (a warning and a timer can coincide).
+    private func takeAudioReading(token: Int, uuid: UUID, round: Int, trigger: String, completion: (() -> Void)?) {
+        guard let call = liveWatchdogCall(token: token, uuid: uuid), !readingInFlight.contains(uuid) else {
+            completion?()
+            return
+        }
+        readingInFlight.insert(uuid)
         call.getStats { [weak self] reports in
             DispatchQueue.main.async {
-                guard let self = self, let live = self.liveWatchdogCall(token: token, uuid: uuid) else { return }
+                guard let self = self else { return }
+                self.readingInFlight.remove(uuid)
+                guard let live = self.liveWatchdogCall(token: token, uuid: uuid) else { return }
                 let local = reports.flatMap { $0.localAudioTrackStats }
                 let remote = reports.flatMap { $0.remoteAudioTrackStats }
-                let micLevel = local.map { Int($0.audioLevel) }.max() ?? -1
-                let speakerLevel = remote.map { Int($0.audioLevel) }.max() ?? -1
-                let packetsIn = remote.reduce(0) { $0 + Int($1.packetsReceived) }
-                let packetsSent = local.reduce(0) { $0 + Int($1.packetsSent) }
-                // Nothing in EITHER direction while the network delivers packets.
-                // A muted or held staffer is never "dead".
-                let deadNow = micLevel == 0 && speakerLevel == 0 && packetsIn > 0 && !live.isMuted && !live.isOnHold
-                // One quiet instant is not enough on its own. Restart when the
-                // plugin's own state says audio is off, or on a second dead
-                // reading in a row with nothing new sent from the mic.
-                let audioOff = !self.audioDevice.isEnabled || !self.audioSessionActive
-                let prevDead = self.watchdogLastDead[uuid] ?? false
-                let sentStalled = self.watchdogLastPacketsSent[uuid].map { $0 == packetsSent } ?? false
-                let confirmed = deadNow && (audioOff || (prevDead && sentStalled))
-                self.watchdogLastDead[uuid] = deadNow
-                self.watchdogLastPacketsSent[uuid] = packetsSent
-                let restarts = self.watchdogRestarts[uuid] ?? 0
-                let canRestart = confirmed && restarts < CapacitorTwilioVoicePlugin.audioWatchdogMaxRestarts
+                let reading = SilentCallHealPolicy.Reading(
+                    micLevel: local.map { Int($0.audioLevel) }.max() ?? -1,
+                    speakerLevel: remote.map { Int($0.audioLevel) }.max() ?? -1,
+                    packetsIn: remote.reduce(0) { $0 + Int($1.packetsReceived) },
+                    packetsSent: local.reduce(0) { $0 + Int($1.packetsSent) })
+                let ctx = SilentCallHealPolicy.Context(
+                    sinceConnect: self.sinceConnect(uuid), callLive: true,
+                    muted: live.isMuted, held: self.userHeld(live, uuid),
+                    audioOff: !self.audioDevice.isEnabled || !self.audioSessionActive)
+                let before = self.healState[uuid] ?? SilentCallHealPolicy.State()
+                let decision = SilentCallHealPolicy.decide(reading, ctx, before)
+                self.healState[uuid] = SilentCallHealPolicy.observe(reading, ctx, before)
+                let deadNow = SilentCallHealPolicy.isDead(reading, muted: ctx.muted, held: ctx.held)
+
                 var data: [String: Any] = [
-                    "callSid": uuid.uuidString,
-                    "twilioSid": live.sid,
-                    "round": round,
-                    "micLevel": micLevel,
-                    "speakerLevel": speakerLevel,
-                    "packetsIn": packetsIn,
-                    "packetsSent": packetsSent,
-                    "sessionActive": self.audioSessionActive,
-                    "audioEnabled": self.audioDevice.isEnabled,
+                    "callSid": uuid.uuidString, "twilioSid": live.sid,
+                    "round": max(round, 0), "trigger": trigger,
+                    "micLevel": reading.micLevel, "speakerLevel": reading.speakerLevel,
+                    "packetsIn": reading.packetsIn, "packetsSent": reading.packetsSent,
+                    "sessionActive": self.audioSessionActive, "audioEnabled": self.audioDevice.isEnabled,
                     "lifecycleGeneration": self.audioLifecycleGeneration,
-                    "phase": "observed",
-                    "action": canRestart ? "restart-requested" : (confirmed ? "gave-up" : (deadNow ? "watching" : ((micLevel > 0 || speakerLevel > 0) ? "audio-observed" : "waiting-for-stats")))
+                    "tries": before.tries, "phase": "observed"
                 ]
                 data.merge(self.audioRecoveryCounts(for: uuid)) { _, new in new }
-                if canRestart {
-                    self.watchdogRestarts[uuid] = restarts + 1
-                    self.watchdogLastDead[uuid] = false
-                    data["restart"] = restarts + 1
-                    data.merge(self.restartCallAudio(token: token, uuid: uuid)) { _, new in new }
+                var log = round == 0 || deadNow || trigger == "recheck"
+                switch decision {
+                case .attempt(let step):
+                    data["action"] = "heal-step"
+                    data["step"] = step.rawValue
+                    data.merge(self.runHealStep(step, token: token, uuid: uuid)) { _, new in new }
+                    log = true
+                case .reportNoSound:
+                    data["action"] = "no-sound-reported"
+                    self.healState[uuid]?.reported = true
+                    log = true
+                case .none(let reason):
+                    data["reason"] = reason
+                    switch reason {
+                    case "sound-ok": data["action"] = "audio-observed"
+                    case "waiting-for-stats": data["action"] = "waiting-for-stats"
+                    case "watching": data["action"] = "watching"
+                    default: data["action"] = "deferred-other-state"
+                    }
                 }
-                // A healthy call is logged once (round 0) as a baseline; every
-                // dead reading and every restart is logged, with iOS's call list,
-                // the audio session and the CallKit timings at that moment.
-                if deadNow || round == 0 {
+                if log {
                     data.merge(self.audioFacts(for: uuid)) { old, _ in old }
                     self.notifyListeners("audioWatchdog", data: data)
                 }
-                if deadNow || round == 0 {
-                    self.scheduleAudioWatchdogCheck(token: token, uuid: uuid, round: round + 1)
-                }
+                completion?()
             }
         }
     }
 
+    // Carry out one repair try. Every try is counted BEFORE it runs, so a try
+    // that throws or is refused still uses up its turn (at most maxTries).
+    // Returns the try's own result for the log; the sound is read again after
+    // recheckAfterTry and the policy decides what comes next.
+    private func runHealStep(_ step: SilentCallHealPolicy.Step, token: Int, uuid: UUID) -> [String: Any] {
+        var st = healState[uuid] ?? SilentCallHealPolicy.State()
+        st.tries += 1
+        st.inFlight = true
+        healState[uuid] = st
+        var out: [String: Any] = ["try": st.tries]
+        switch step {
+        case .deviceToggle:
+            out.merge(reassertSessionCategory()) { _, new in new }
+            toggleAudioDevice(token: token, uuid: uuid)
+            out["result"] = "requested"
+        case .sessionActivate:
+            // Session re-activation while CallKit owns the call. iOS may refuse
+            // it; a refusal is logged and the ladder moves on to the CallKit
+            // hold, which is how CallKit itself hands the audio back.
+            let r = restartCallAudio(token: token, uuid: uuid)
+            out.merge(r) { _, new in new }
+            out["result"] = (r["action"] as? String) == "activation-failed" ? "refused" : "requested"
+            out["action"] = "heal-step"
+        case .holdUnhold:
+            out["result"] = healHoldThenUnhold(token: token, uuid: uuid)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + SilentCallHealPolicy.recheckAfterTry) { [weak self] in
+            guard let self = self, self.liveWatchdogCall(token: token, uuid: uuid) != nil else { return }
+            self.healState[uuid]?.inFlight = false
+            self.takeAudioReading(token: token, uuid: uuid, round: -1, trigger: "recheck", completion: nil)
+        }
+        return out
+    }
+
+    // Step 3: a CallKit hold, then unhold. Lifting a CallKit hold is the other
+    // path on which iOS hands a call its audio. Never on a call already held,
+    // and our unhold is skipped if the staffer put the call on hold meanwhile.
+    private func healHoldThenUnhold(token: Int, uuid: UUID) -> String {
+        guard let call = liveWatchdogCall(token: token, uuid: uuid), !call.isOnHold else { return "skipped-held" }
+        healHoldPhase[uuid] = .holding
+        userHoldSinceHeal.remove(uuid)
+        let hold = CXTransaction(action: CXSetHeldCallAction(call: uuid, onHold: true))
+        callKitCallController.request(hold) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let error = error {
+                    self.healHoldPhase.removeValue(forKey: uuid)
+                    self.emitHealHoldResult(uuid: uuid, result: "hold-refused", error: error)
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + SilentCallHealPolicy.holdDwell) { [weak self] in
+                    self?.liftHealHold(token: token, uuid: uuid)
+                }
+            }
+        }
+        return "requested"
+    }
+
+    private func liftHealHold(token: Int, uuid: UUID) {
+        let live = liveWatchdogCall(token: token, uuid: uuid)
+        guard SilentCallHealPolicy.mayLiftHealHold(heldNow: live?.isOnHold ?? false,
+                                                   userHoldSinceHeal: userHoldSinceHeal.contains(uuid),
+                                                   callLive: live != nil) else {
+            let keptUserHold = userHoldSinceHeal.contains(uuid)
+            healHoldPhase.removeValue(forKey: uuid)
+            userHoldSinceHeal.remove(uuid)
+            if live != nil { emitHealHoldResult(uuid: uuid, result: keptUserHold ? "kept-user-hold" : "not-held", error: nil) }
+            return
+        }
+        healHoldPhase[uuid] = .unholding
+        let unhold = CXTransaction(action: CXSetHeldCallAction(call: uuid, onHold: false))
+        callKitCallController.request(unhold) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self = self, let error = error else { return }
+                self.healHoldPhase.removeValue(forKey: uuid)
+                // The call is still held: the app's Hold button must say so.
+                self.notifyListeners("callHoldChanged", data: ["callSid": uuid.uuidString, "onHold": true, "byApp": false])
+                self.emitHealHoldResult(uuid: uuid, result: "unhold-refused", error: error)
+                // The ladder cannot go on from a hold it could not lift: say
+                // "no sound" now, so the staffer and the server know at once.
+                guard self.liveWatchdogCall(token: token, uuid: uuid) != nil,
+                      self.healState[uuid]?.reported == false else { return }
+                self.healState[uuid]?.reported = true
+                var data: [String: Any] = ["callSid": uuid.uuidString, "action": "no-sound-reported",
+                                           "reason": "unhold-refused", "phase": "callback",
+                                           "tries": self.healState[uuid]?.tries ?? 0]
+                if let sid = self.activeCalls[uuid.uuidString]?.sid { data["twilioSid"] = sid }
+                self.notifyListeners("audioWatchdog", data: data)
+            }
+        }
+    }
+
+    private func emitHealHoldResult(uuid: UUID, result: String, error: Error?) {
+        var data: [String: Any] = ["callSid": uuid.uuidString, "action": "heal-step",
+                                   "step": SilentCallHealPolicy.Step.holdUnhold.rawValue,
+                                   "result": result, "phase": "callback"]
+        if let sid = activeCalls[uuid.uuidString]?.sid { data["twilioSid"] = sid }
+        if let error = error as NSError? {
+            data["errorDomain"] = String(error.domain.prefix(96))
+            data["errorCode"] = error.code
+        }
+        notifyListeners("audioWatchdog", data: data)
+    }
     // Turn the call's audio back on: make sure the session is active (CallKit
     // normally does this in didActivate; on a dead call it never did), then stop
     // and restart the audio graph and re-apply the staffer's speaker choice.
@@ -1834,6 +2043,27 @@ extension CapacitorTwilioVoicePlugin: CXProviderDelegate {
 
     public func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
         if let call = activeCalls[action.callUUID.uuidString] {
+            let uuid = action.callUUID
+            // Our own self-heal hold/unhold (step 3): the call's state follows
+            // it, but the app is not told of a hold that lasts under a second,
+            // and it is never mistaken for a hold iOS imposed.
+            let phase = healHoldPhase[uuid]
+            let byHeal = (phase == .holding && action.isOnHold) || (phase == .unholding && !action.isOnHold)
+            if byHeal {
+                if action.isOnHold { healHoldPhase[uuid] = .held } else { healHoldPhase.removeValue(forKey: uuid) }
+                call.isOnHold = action.isOnHold
+                if !call.isOnHold {
+                    audioDevice.isEnabled = true
+                    toggleAudioRoute(toSpeaker: lastSpeakerChoice)
+                    activeCall = call
+                }
+                action.fulfill()
+                emitCallKitEvent(action.isOnHold ? "hold" : "unhold", uuid: uuid,
+                                 extra: ["onHold": action.isOnHold, "byApp": true, "byHeal": true])
+                return
+            }
+            // Anyone else holding the call while a heal hold is in flight wins.
+            if phase != nil, action.isOnHold { userHoldSinceHeal.insert(uuid) }
             let byApp = appHoldRequested
             appHoldRequested = false
             // Only a hold iOS imposed on a call that was NOT already held may be
