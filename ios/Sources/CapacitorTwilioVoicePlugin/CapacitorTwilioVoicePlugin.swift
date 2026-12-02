@@ -2078,6 +2078,17 @@ extension CapacitorTwilioVoicePlugin: CXProviderDelegate {
         action.fulfill()
     }
 
+    // Dec 2 2026: a key pressed on Apple's own call screen (lock screen, CarPlay)
+    // arrives here. With no handler the press was dropped without a word.
+    public func provider(_ provider: CXProvider, perform action: CXPlayDTMFCallAction) {
+        guard let call = activeCalls[action.callUUID.uuidString] else {
+            action.fail()
+            return
+        }
+        call.sendDigits(action.digits)
+        action.fulfill()
+    }
+
     public func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
         if let call = activeCalls[action.callUUID.uuidString] {
             let uuid = action.callUUID
