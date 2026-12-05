@@ -69,6 +69,12 @@ public class CapacitorTwilioVoicePlugin: CAPPlugin, CAPBridgedPlugin, PushKitEve
     // Set when iOS itself asks to end a call (CXEndCallAction we did not start).
     // Reported with callDisconnected so a dropped call says WHO ended it.
     private var systemEndRequested: Bool = false
+    // Dec 5 2026 (logging only): WHICH call each end flag belongs to. Two
+    // calls in a row ended at exactly 909 s with endedBy "app"; these let a
+    // leftover flag from an earlier call be told apart from a real request
+    // for this one. They never decide whether or how a call ends.
+    private var endRequestedFor: UUID?
+    private var systemEndFor: UUID?
     // A hold the APP asked for (not iOS for another call). Only a CallKit-imposed
     // hold may be lifted automatically when the other call ends.
     private var appHoldRequested: Bool = false
@@ -697,9 +703,11 @@ public class CapacitorTwilioVoicePlugin: CAPPlugin, CAPBridgedPlugin, PushKitEve
 
         if let callSid = callSid, let activeCall = activeCalls[callSid] {
             userInitiatedDisconnect = true
+            endRequestedFor = activeCall.uuid
             performEndCallAction(uuid: activeCall.uuid!)
         } else if let activeCall = getActiveCall() {
             userInitiatedDisconnect = true
+            endRequestedFor = activeCall.uuid
             performEndCallAction(uuid: activeCall.uuid!)
         } else {
             call.reject("No active call found")
@@ -1300,6 +1308,17 @@ extension CapacitorTwilioVoicePlugin: CallDelegate {
     }
 
     public func callDidConnect(call: Call) {
+        // Dec 5 2026: an end flag left by ANOTHER call must not label this one.
+        // Only a flag that belongs to a different call is cleared, so an End
+        // pressed while this call was still connecting keeps working as before.
+        let staleApp = userInitiatedDisconnect && endRequestedFor != call.uuid
+        let staleSystem = systemEndRequested && systemEndFor != call.uuid
+        if staleApp || staleSystem {
+            emitCallKitEvent("end-flag-cleared", uuid: call.uuid,
+                             extra: ["staleApp": staleApp, "staleSystem": staleSystem])
+            if staleApp { userInitiatedDisconnect = false; endRequestedFor = nil }
+            if staleSystem { systemEndRequested = false; systemEndFor = nil }
+        }
         if playCustomRingback {
             stopRingback()
         }
@@ -1370,6 +1389,8 @@ extension CapacitorTwilioVoicePlugin: CallDelegate {
         let endedBy = userInitiatedDisconnect ? "app" : (systemEndRequested ? "system" : "remote-or-network")
         userInitiatedDisconnect = false
         systemEndRequested = false
+        endRequestedFor = nil
+        systemEndFor = nil
         heldByCallKit = false
         appHoldRequested = false
 
@@ -2072,7 +2093,17 @@ extension CapacitorTwilioVoicePlugin: CXProviderDelegate {
         } else if let call = activeCalls[action.callUUID.uuidString] {
             // Not started by endCall() from the app: iOS itself (or the user on
             // the system call screen / a headset button) asked to end it.
-            if !userInitiatedDisconnect { systemEndRequested = true }
+            // Logged BEFORE the disconnect (Dec 5 2026): byApp is true only when
+            // our own endCall() asked to end THIS call; endFlag is the raw flag,
+            // so a leftover flag from another call shows as endFlag && !byApp.
+            // A car, Bluetooth, side-button or system-screen hang-up = byApp false.
+            emitCallKitEvent("end-requested", uuid: action.callUUID,
+                             extra: ["byApp": endRequestedFor == action.callUUID,
+                                     "endFlag": userInitiatedDisconnect])
+            if !userInitiatedDisconnect {
+                systemEndRequested = true
+                systemEndFor = action.callUUID
+            }
             call.disconnect()
         }
         action.fulfill()
