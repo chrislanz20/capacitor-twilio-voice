@@ -90,6 +90,13 @@ public class CapacitorTwilioVoicePlugin: CAPPlugin, CAPBridgedPlugin, PushKitEve
         let callerId: String?
     }
     private var pendingOutgoingCalls: [UUID: PendingOutgoingCall] = [:]
+    // Dec 5 2026: outgoing calls CallKit was told are CONNECTING but not yet
+    // CONNECTED. Until reportOutgoingCall(with:connectedAt:) is sent, iOS keeps
+    // the call at hasConnected == false for its whole life (measured: an
+    // 18-minute call still read connected:false), so when a cellular call rang
+    // iOS ended ours (end-requested, byApp false, endedBy "system") instead of
+    // treating it as a live call it can hold.
+    private var outgoingAwaitingConnect = Set<UUID>()
     // Dead-audio watchdog (Nov 3 2026). Calls answered on an iPhone connected with
     // the mic AND the speaker at exactly 0 for the whole call: 9 of one staffer's
     // 38 calls over two days. Audio here only starts when CallKit calls
@@ -1323,6 +1330,15 @@ extension CapacitorTwilioVoicePlugin: CallDelegate {
             stopRingback()
         }
 
+        // Tell CallKit our outgoing call is now CONNECTED (Apple:
+        // CXProvider.reportOutgoingCall(with:connectedAt:)). Without this the
+        // system treats it as still dialing for its whole life. Incoming calls
+        // need nothing: fulfilling CXAnswerCallAction marks them connected.
+        if let uuid = call.uuid, outgoingAwaitingConnect.remove(uuid) != nil {
+            callKitProvider?.reportOutgoingCall(with: uuid, connectedAt: Date())
+            emitCallKitEvent("outgoing-connected", uuid: uuid)
+        }
+
         if let completion = callKitCompletionCallback {
             completion(true)
         }
@@ -1391,6 +1407,7 @@ extension CapacitorTwilioVoicePlugin: CallDelegate {
         systemEndRequested = false
         endRequestedFor = nil
         systemEndFor = nil
+        if let gone = call.uuid { outgoingAwaitingConnect.remove(gone) }
         heldByCallKit = false
         appHoldRequested = false
 
@@ -2053,6 +2070,7 @@ extension CapacitorTwilioVoicePlugin: CXProviderDelegate {
         }
 
         provider.reportOutgoingCall(with: uuid, startedConnectingAt: Date())
+        outgoingAwaitingConnect.insert(uuid)
 
         performVoiceCall(uuid: uuid, to: to, callerId: callDetails.callerId) { [weak self] success in
             callDetails.completion(success)
