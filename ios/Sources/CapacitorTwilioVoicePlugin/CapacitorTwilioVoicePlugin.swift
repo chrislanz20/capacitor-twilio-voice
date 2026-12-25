@@ -809,21 +809,38 @@ public class CapacitorTwilioVoicePlugin: CAPPlugin, CAPBridgedPlugin, PushKitEve
         }
 
         let callSid = call.getString("callSid")
-        var targetCall: Call?
 
-        if let callSid = callSid {
-            targetCall = activeCalls[callSid]
-        } else {
-            targetCall = getActiveCall()
+        // On main: Capacitor calls plugin methods on a background queue, while
+        // activeCalls and the Twilio call belong to the main thread.
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.reject(KeypadPress.Refusal.noCall.message)
+                return
+            }
+            let targetCall: Call?
+            if let callSid = callSid {
+                targetCall = self.activeCalls[callSid]
+            } else {
+                targetCall = self.getActiveCall()
+            }
+            if let refusal = self.sendKeypadDigits(digits, on: targetCall) {
+                call.reject(refusal.message, refusal.rawValue)
+            } else {
+                call.resolve(["success": true])
+            }
         }
+    }
 
-        guard let activeCall = targetCall else {
-            call.reject("No active call found")
-            return
+    /// Sends the digits on this call, or says why it cannot. Nil = handed to
+    /// Twilio on a connected call (Twilio gives no receipt from the far end).
+    private func sendKeypadDigits(_ digits: String, on target: Call?) -> KeypadPress.Refusal? {
+        switch KeypadPress.decide(digits: digits, hasCall: target != nil, isConnected: target?.state == .connected) {
+        case .refuse(let refusal):
+            return refusal
+        case .send(let clean):
+            target?.sendDigits(clean)
+            return nil
         }
-
-        activeCall.sendDigits(digits)
-        call.resolve(["success": true])
     }
 
     @objc func setSpeaker(_ call: CAPPluginCall) {
@@ -2129,13 +2146,19 @@ extension CapacitorTwilioVoicePlugin: CXProviderDelegate {
 
     // Dec 2 2026: a key pressed on Apple's own call screen (lock screen, CarPlay)
     // arrives here. With no handler the press was dropped without a word.
+    // Dec 24 2026: fulfilled only when it was handed to a connected call, on the
+    // call iOS named (never "the other one" when two are up). Both outcomes are
+    // reported to the app, never with the digit (it can be a PIN).
     public func provider(_ provider: CXProvider, perform action: CXPlayDTMFCallAction) {
-        guard let call = activeCalls[action.callUUID.uuidString] else {
+        let call = activeCalls[action.callUUID.uuidString]
+        let onHold = call?.isOnHold ?? false
+        if let refusal = sendKeypadDigits(action.digits, on: call) {
             action.fail()
-            return
+            emitCallKitEvent("keypad-not-sent", uuid: action.callUUID, extra: ["reason": refusal.rawValue, "onHold": onHold])
+        } else {
+            action.fulfill()
+            emitCallKitEvent("keypad-sent", uuid: action.callUUID, extra: ["onHold": onHold])
         }
-        call.sendDigits(action.digits)
-        action.fulfill()
     }
 
     public func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
